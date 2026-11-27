@@ -70,6 +70,17 @@ log() {
     echo "[setup] $1"
 }
 
+RUNTIME_COMMON_HELPER="${REMOTE_DIR}/scripts/runtime-common.sh"
+[ ! -f "$RUNTIME_COMMON_HELPER" ] && RUNTIME_COMMON_HELPER="${REMOTE_DIR}/runtime-common.sh"
+
+# Source the shared helper before the installer-local sync_managed_rules below so
+# the template-initializing version in this file keeps precedence.
+if [ ! -f "$RUNTIME_COMMON_HELPER" ]; then
+    log "ERROR: Missing shared runtime helper at $RUNTIME_COMMON_HELPER"
+    exit 1
+fi
+. "$RUNTIME_COMMON_HELPER"
+
 ensure_project_script_permissions() {
     local script_path
 
@@ -77,87 +88,6 @@ ensure_project_script_permissions() {
         [ -f "$script_path" ] || continue
         chmod 700 "$script_path" 2>/dev/null || chmod +x "$script_path" 2>/dev/null || true
     done
-}
-
-get_policy_value() {
-    local key="$1"
-    local default_value="$2"
-    local policy_conf="${REMOTE_DIR}/ips-policy.conf"
-    local value
-
-    [ -f "$policy_conf" ] || policy_conf="/etc/suricata/ips-policy.conf"
-    [ -f "$policy_conf" ] || {
-        printf '%s' "$default_value"
-        return 0
-    }
-
-    value="$(sed -n "s/^${key}=//p" "$policy_conf" | tail -n 1 | tr -d '\r')"
-    value="$(printf '%s' "$value" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//")"
-    value="${value#\"}"
-    value="${value%\"}"
-    value="${value#\'}"
-    value="${value%\'}"
-
-    if [ -n "$value" ]; then
-        printf '%s' "$value"
-    else
-        printf '%s' "$default_value"
-    fi
-}
-
-is_valid_cron_schedule() {
-    [ -n "${1:-}" ] || return 1
-    printf '%s\n' "$1" | awk '
-        function isnum(v) { return v ~ /^[0-9]+$/ }
-        function check_token(tok, min, max,    base, step, pair) {
-            base = tok
-            step = ""
-            if (index(tok, "/")) {
-                split(tok, pair, "/")
-                if (length(pair[1]) == 0 || length(pair[2]) == 0) return 0
-                base = pair[1]
-                step = pair[2]
-                if (!isnum(step) || step < 1) return 0
-            }
-            if (base == "*") return 1
-            if (index(base, "-")) {
-                split(base, pair, "-")
-                if (length(pair[1]) == 0 || length(pair[2]) == 0) return 0
-                if (!isnum(pair[1]) || !isnum(pair[2])) return 0
-                if (pair[1] < min || pair[1] > max || pair[2] < min || pair[2] > max) return 0
-                return (pair[1] <= pair[2])
-            }
-            if (isnum(base)) return (base >= min && base <= max)
-            return 0
-        }
-        function check_field(field, min, max,    i, n, parts) {
-            n = split(field, parts, ",")
-            if (n < 1) return 0
-            for (i = 1; i <= n; i++) {
-                if (!check_token(parts[i], min, max)) return 0
-            }
-            return 1
-        }
-        NF != 5 { exit 1 }
-        !check_field($1, 0, 59) { exit 1 }
-        !check_field($2, 0, 23) { exit 1 }
-        !check_field($3, 1, 31) { exit 1 }
-        !check_field($4, 1, 12) { exit 1 }
-        !check_field($5, 0, 7)  { exit 1 }
-        { exit 0 }
-    ' >/dev/null 2>&1
-}
-
-cron_or_default() {
-    local candidate="$1"
-    local fallback="$2"
-    local label="$3"
-    if is_valid_cron_schedule "$candidate"; then
-        printf '%s' "$candidate"
-    else
-        [ -n "$candidate" ] && log "Invalid ${label} cron '$candidate'; using '$fallback'."
-        printf '%s' "$fallback"
-    fi
 }
 
 sync_managed_rules() {
@@ -188,91 +118,6 @@ sync_managed_rules() {
     chown -R suricata:suricata "$RULES_DST" 2>/dev/null || true
 }
 
-ensure_suricata_update_cron() {
-    local update_cron prune_cron target_update target_prune
-    update_cron="$(get_policy_value "SURICATA_UPDATE_CRON" "30 3 * * *")"
-    prune_cron="$(get_policy_value "POST_UPDATE_PRUNE_CRON" "32 3 * * *")"
-    update_cron="$(cron_or_default "$update_cron" "30 3 * * *" "SURICATA_UPDATE_CRON")"
-    prune_cron="$(cron_or_default "$prune_cron" "32 3 * * *" "POST_UPDATE_PRUNE_CRON")"
-    target_update="${update_cron} /usr/bin/suricata-update --fail --no-test"
-    target_prune="${prune_cron} ${POST_UPDATE_PRUNE_SCRIPT}"
-    [ -d "$(dirname "$CRON_FILE")" ] || mkdir -p "$(dirname "$CRON_FILE")"
-    [ -f "$CRON_FILE" ] || touch "$CRON_FILE"
-
-    awk -v target_update="$target_update" -v target_prune="$target_prune" '
-        BEGIN { wrote_update = 0; wrote_prune = 0 }
-        $0 == target_update {
-            if (!wrote_update) {
-                print target_update
-                wrote_update = 1
-            }
-            next
-        }
-        index($0, "suricata-update") {
-            if (!wrote_update) {
-                print target_update
-                wrote_update = 1
-            }
-            next
-        }
-        $0 == target_prune {
-            if (!wrote_prune) {
-                print target_prune
-                wrote_prune = 1
-            }
-            next
-        }
-        index($0, "post-update-prune.sh") {
-            if (!wrote_prune) {
-                print target_prune
-                wrote_prune = 1
-            }
-            next
-        }
-        { print }
-        END {
-            if (!wrote_update) print target_update
-            if (!wrote_prune) print target_prune
-        }
-    ' "$CRON_FILE" > "${CRON_FILE}.tmp"
-
-    if ! cmp -s "$CRON_FILE" "${CRON_FILE}.tmp" 2>/dev/null; then
-        mv "${CRON_FILE}.tmp" "$CRON_FILE"
-        log "Canonicalized Suricata cron (update: $update_cron, prune: $prune_cron)"
-        /etc/init.d/cron restart >/dev/null 2>&1 || true
-    else
-        rm -f "${CRON_FILE}.tmp"
-    fi
-}
-
-ensure_runner_update_cron() {
-    local auto_update
-    local runner_update_cron
-    local target_cron
-    auto_update="$(get_policy_value "ENABLE_AUTO_UPDATE" "0" | tr -d ' \n\r\t')"
-    runner_update_cron="$(get_policy_value "RUNNER_UPDATE_CRON" "30 4 * * *")"
-    runner_update_cron="$(cron_or_default "$runner_update_cron" "30 4 * * *" "RUNNER_UPDATE_CRON")"
-    target_cron="${runner_update_cron} /bin/ash ${REMOTE_DIR}/runner.sh update"
-    [ -d "$(dirname "$CRON_FILE")" ] || mkdir -p "$(dirname "$CRON_FILE")"
-    [ -f "$CRON_FILE" ] || touch "$CRON_FILE"
-
-    if [ "$auto_update" = "1" ]; then
-        if ! grep -Fqx "$target_cron" "$CRON_FILE" 2>/dev/null; then
-            log "Enabling automated runner updates in cron ($runner_update_cron)..."
-            (grep -Fv "runner.sh update" "$CRON_FILE" 2>/dev/null || true; echo "$target_cron") > "${CRON_FILE}.tmp"
-            mv "${CRON_FILE}.tmp" "$CRON_FILE"
-            /etc/init.d/cron restart >/dev/null 2>&1 || true
-        fi
-    else
-        if grep -Fq "runner.sh update" "$CRON_FILE" 2>/dev/null; then
-            log "Disabling automated runner updates in cron..."
-            grep -Fv "runner.sh update" "$CRON_FILE" > "${CRON_FILE}.tmp"
-            mv "${CRON_FILE}.tmp" "$CRON_FILE"
-            /etc/init.d/cron restart >/dev/null 2>&1 || true
-        fi
-    fi
-}
-
 install_logrotate_policy() {
     [ -f "$LOGROTATE_SRC" ] || return 0
 
@@ -280,24 +125,6 @@ install_logrotate_policy() {
         cp -f "$LOGROTATE_SRC" "$LOGROTATE_DST"
         chmod 644 "$LOGROTATE_DST" 2>/dev/null || true
         log "Installed logrotate policy at $LOGROTATE_DST"
-    fi
-}
-
-cleanup_legacy_logrotate_cron() {
-    [ -f "$CRON_FILE" ] || return 0
-
-    awk '
-        index($0, "/etc/logrotate.d/route10-suricata-runner") { next }
-        index($0, "logrotate.route10-suricata.state") { next }
-        { print }
-    ' "$CRON_FILE" > "${CRON_FILE}.tmp"
-
-    if ! cmp -s "$CRON_FILE" "${CRON_FILE}.tmp" 2>/dev/null; then
-        mv "${CRON_FILE}.tmp" "$CRON_FILE"
-        /etc/init.d/cron restart >/dev/null 2>&1 || true
-        log "Removed legacy 4-hour Route10 Suricata Runner logrotate cron entry."
-    else
-        rm -f "${CRON_FILE}.tmp"
     fi
 }
 

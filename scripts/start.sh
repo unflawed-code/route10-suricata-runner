@@ -17,6 +17,8 @@ PENDING_FILE="${REMOTE_DIR}/BOOT_PENDING"
 SETUP_SENTINEL="${REMOTE_DIR}/.setup_done"
 VECTORSCAN_HELPER="${REMOTE_DIR}/scripts/vectorscan-runtime.sh"
 [ ! -f "$VECTORSCAN_HELPER" ] && VECTORSCAN_HELPER="${REMOTE_DIR}/vectorscan-runtime.sh"
+RUNTIME_COMMON_HELPER="${REMOTE_DIR}/scripts/runtime-common.sh"
+[ ! -f "$RUNTIME_COMMON_HELPER" ] && RUNTIME_COMMON_HELPER="${REMOTE_DIR}/runtime-common.sh"
 VECTORSCAN_RUNTIME_ROOT="/a/suricata-vectorscan"
 CRON_FILE="/etc/crontabs/root"
 UCI_CONFIG_FILE="/etc/config/suricata-runner"
@@ -29,144 +31,6 @@ log() {
     line="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
     echo "$line" >> "$LOG_FILE"
     echo "$line"
-}
-
-get_policy_value() {
-    local key="$1"
-    local default_value="$2"
-    local policy_conf="${REMOTE_DIR}/ips-policy.conf"
-    local value
-
-    [ -f "$policy_conf" ] || policy_conf="/etc/suricata/ips-policy.conf"
-    [ -f "$policy_conf" ] || {
-        printf '%s' "$default_value"
-        return 0
-    }
-
-    value="$(sed -n "s/^${key}=//p" "$policy_conf" | tail -n 1 | tr -d '\r')"
-    value="$(printf '%s' "$value" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//")"
-    value="${value#\"}"
-    value="${value%\"}"
-    value="${value#\'}"
-    value="${value%\'}"
-
-    if [ -n "$value" ]; then
-        printf '%s' "$value"
-    else
-        printf '%s' "$default_value"
-    fi
-}
-
-is_valid_cron_schedule() {
-    [ -n "${1:-}" ] || return 1
-    printf '%s\n' "$1" | awk '
-        function isnum(v) { return v ~ /^[0-9]+$/ }
-        function check_token(tok, min, max,    base, step, pair) {
-            base = tok
-            step = ""
-            if (index(tok, "/")) {
-                split(tok, pair, "/")
-                if (length(pair[1]) == 0 || length(pair[2]) == 0) return 0
-                base = pair[1]
-                step = pair[2]
-                if (!isnum(step) || step < 1) return 0
-            }
-            if (base == "*") return 1
-            if (index(base, "-")) {
-                split(base, pair, "-")
-                if (length(pair[1]) == 0 || length(pair[2]) == 0) return 0
-                if (!isnum(pair[1]) || !isnum(pair[2])) return 0
-                if (pair[1] < min || pair[1] > max || pair[2] < min || pair[2] > max) return 0
-                return (pair[1] <= pair[2])
-            }
-            if (isnum(base)) return (base >= min && base <= max)
-            return 0
-        }
-        function check_field(field, min, max,    i, n, parts) {
-            n = split(field, parts, ",")
-            if (n < 1) return 0
-            for (i = 1; i <= n; i++) {
-                if (!check_token(parts[i], min, max)) return 0
-            }
-            return 1
-        }
-        NF != 5 { exit 1 }
-        !check_field($1, 0, 59) { exit 1 }
-        !check_field($2, 0, 23) { exit 1 }
-        !check_field($3, 1, 31) { exit 1 }
-        !check_field($4, 1, 12) { exit 1 }
-        !check_field($5, 0, 7)  { exit 1 }
-        { exit 0 }
-    ' >/dev/null 2>&1
-}
-
-cron_or_default() {
-    local candidate="$1"
-    local fallback="$2"
-    local label="$3"
-    if is_valid_cron_schedule "$candidate"; then
-        printf '%s' "$candidate"
-    else
-        [ -n "$candidate" ] && log "Invalid ${label} cron '$candidate'; using '$fallback'."
-        printf '%s' "$fallback"
-    fi
-}
-
-ensure_suricata_update_cron() {
-    local update_cron prune_cron target_update target_prune
-    update_cron="$(get_policy_value "SURICATA_UPDATE_CRON" "30 3 * * *")"
-    prune_cron="$(get_policy_value "POST_UPDATE_PRUNE_CRON" "32 3 * * *")"
-    update_cron="$(cron_or_default "$update_cron" "30 3 * * *" "SURICATA_UPDATE_CRON")"
-    prune_cron="$(cron_or_default "$prune_cron" "32 3 * * *" "POST_UPDATE_PRUNE_CRON")"
-    target_update="${update_cron} /usr/bin/suricata-update --fail --no-test"
-    target_prune="${prune_cron} ${POST_UPDATE_PRUNE_SCRIPT}"
-    [ -d "$(dirname "$CRON_FILE")" ] || mkdir -p "$(dirname "$CRON_FILE")"
-    [ -f "$CRON_FILE" ] || touch "$CRON_FILE"
-
-    awk -v target_update="$target_update" -v target_prune="$target_prune" '
-        BEGIN { wrote_update = 0; wrote_prune = 0 }
-        $0 == target_update {
-            if (!wrote_update) {
-                print target_update
-                wrote_update = 1
-            }
-            next
-        }
-        index($0, "suricata-update") {
-            if (!wrote_update) {
-                print target_update
-                wrote_update = 1
-            }
-            next
-        }
-        $0 == target_prune {
-            if (!wrote_prune) {
-                print target_prune
-                wrote_prune = 1
-            }
-            next
-        }
-        index($0, "post-update-prune.sh") {
-            if (!wrote_prune) {
-                print target_prune
-                wrote_prune = 1
-            }
-            next
-        }
-        { print }
-        END {
-            if (!wrote_update) print target_update
-            if (!wrote_prune) print target_prune
-        }
-    ' "$CRON_FILE" > "${CRON_FILE}.tmp"
-
-    if ! cmp -s "$CRON_FILE" "${CRON_FILE}.tmp" 2>/dev/null; then
-        mv "${CRON_FILE}.tmp" "$CRON_FILE"
-        log "Canonicalized Suricata cron (update: $update_cron, prune: $prune_cron)"
-        /etc/init.d/cron restart >/dev/null 2>&1 || true
-    else
-        rm -f "${CRON_FILE}.tmp"
-    fi
 }
 
 # 0. Initial Setup Check
@@ -196,7 +60,18 @@ if [ -f "$PENDING_FILE" ]; then
     exit 1
 fi
 
-# 2a. Fast-Path: Already Running Check
+# 2a. Cron Self-Heal
+# A firmware update wipes /etc/crontabs/root while /cfg (and .setup_done) persist.
+# Repair the managed cron entries here, before the fast-path checks below, so an
+# already-running Suricata or boot-prune cannot skip the repair for this boot.
+if [ -f "$RUNTIME_COMMON_HELPER" ]; then
+    . "$RUNTIME_COMMON_HELPER"
+    ensure_suricata_update_cron
+else
+    log "WARNING: Missing shared runtime helper at $RUNTIME_COMMON_HELPER; skipping cron repair."
+fi
+
+# 2b. Fast-Path: Already Running Check
 if pgrep -f "Suricata-Main" >/dev/null 2>&1; then
     exit 0
 fi
@@ -243,12 +118,17 @@ fi
     exit 1
 }
 
+if [ ! -f "$RUNTIME_COMMON_HELPER" ]; then
+    echo "ERROR: Missing shared runtime helper at $RUNTIME_COMMON_HELPER"
+    log "Aborting: Missing shared runtime helper at $RUNTIME_COMMON_HELPER"
+    exit 1
+fi
+. "$RUNTIME_COMMON_HELPER"
+
 if ! ensure_vectorscan_runtime_from_archive "$REMOTE_DIR" "$VECTORSCAN_RUNTIME_ROOT"; then
     log "Aborting: Failed to ensure Vectorscan runtime from archive."
     exit 1
 fi
-
-ensure_suricata_update_cron
 
 if [ -f "${REMOTE_DIR}/scripts/90-suricata-firewall" ]; then
     mkdir -p /etc/hotplug.d/firewall

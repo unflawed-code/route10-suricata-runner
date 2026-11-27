@@ -45,6 +45,7 @@ jobs:
           set -euo pipefail
           sh tests/run_test.sh
           sh tests/test-inline-stability-sync.sh
+          sh tests/test-multiline-rule-policy.sh
 
       - name: Build release archive
         id: build

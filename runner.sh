@@ -51,6 +51,7 @@ Usage:
   /bin/ash <project-dir>/runner.sh --help
 
 Commands:
+  setup                    Run setup.sh to install or repair the runtime
   apply                    Run boot-prune.sh with default delay 0
   prune                    Alias of apply
   boot-prune               Alias of apply
@@ -74,6 +75,11 @@ Examples:
   /bin/ash <project-dir>/runner.sh update
   /bin/ash <project-dir>/runner.sh --version
 EOF
+}
+
+run_setup() {
+    require_file "$SETUP_SCRIPT"
+    /bin/ash "$SETUP_SCRIPT" "$@"
 }
 
 run_apply() {
