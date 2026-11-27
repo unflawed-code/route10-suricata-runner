@@ -46,6 +46,7 @@ jobs:
           sh tests/run_test.sh
           sh tests/test-inline-stability-sync.sh
           sh tests/test-multiline-rule-policy.sh
+          sh tests/test-update-verify.sh
 
       - name: Build release archive
         id: build
@@ -65,6 +66,27 @@ jobs:
           )
           echo "archive_name=${name}.tar.gz" >> "$GITHUB_OUTPUT"
           sha256sum dist/*
+
+      # git archive ships tracked files only. An untracked verifier would be
+      # silently omitted and every device would refuse the update, so fail
+      # before publishing.
+      - name: Verify release archive contains the vendored verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${{ steps.build.outputs.archive_name }}"
+          tar -tzf "dist/${archive}" > "${RUNNER_TEMP}/archive-listing.txt"
+          if ! grep -q '/lib/vendor/route10-signature\.sh$' "${RUNNER_TEMP}/archive-listing.txt"; then
+            echo "ERROR: ${archive} is missing lib/vendor/route10-signature.sh" >&2
+            echo "Commit the vendored verifier before tagging a release." >&2
+            exit 1
+          fi
+          if ! grep -q '/conf/trust\.conf$' "${RUNNER_TEMP}/archive-listing.txt"; then
+            echo "ERROR: ${archive} is missing conf/trust.conf" >&2
+            echo "Commit the trust anchor before tagging a release." >&2
+            exit 1
+          fi
+          echo "vendored verifier and trust anchor present in ${archive}"
 
       - name: Generate SLSA subject
         id: hash
@@ -110,14 +132,35 @@ jobs:
           name: release-artifacts
           path: dist
 
-      - name: Publish GitHub release assets
+      # The release is created as a draft on purpose: the archive is not
+      # downloadable by devices until a human signs it and publishes, so a
+      # release cannot go live without a signature.
+      - name: Create draft release with assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes "Automated release artifacts for ${GITHUB_REF_NAME}."
+          tag="${GITHUB_REF_NAME}"
+          asset="${GITHUB_REPOSITORY##*/}-${tag}.tar.gz"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "$have" | grep -qxF "$asset"; then
+              echo "Release $tag already carries $asset; leaving it untouched."
+              exit 0
+            fi
+            # The SLSA generator creates and publishes the release itself when
+            # it uploads provenance, so turn that into the draft the signing
+            # step expects instead of assuming we created it.
+            echo "Release $tag exists but has no archive; attaching it and going back to draft."
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --draft --title "$tag" --notes "Automated release artifacts for ${tag}."
+          else
+            gh release create "$tag" dist/* --draft --title "$tag" --notes "Automated release artifacts for ${tag}."
           fi
-          gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+
+          echo "Draft release $tag is ready. Sign the asset, then publish:"
+          echo "  ./scripts/sign-release-asset.sh $tag"
+          echo "  gh release edit $tag --draft=false"

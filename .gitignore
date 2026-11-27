@@ -1,3 +1,7 @@
 rules/*.rules
 
 ips-policy-local.conf
+
+# Offline release signing key and detached signatures: never commit either.
+.release-keys/
+*.sig

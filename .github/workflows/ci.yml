@@ -27,6 +27,31 @@ jobs:
             bash -n "$file"
           done
 
+
+      - name: Verify vendored signature verifier digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd lib/vendor
+          sha256sum -c route10-signature.sh.sha256
+
+      # conf/trust.conf is preserved across updates, so a release can never
+      # repair a missing key: the devices just stop verifying, permanently.
+      - name: Verify the update trust anchor is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -c '. ./conf/trust.conf; printf "%s\n" "${RUNNER_UPDATE_PUBKEY:-}"' > /tmp/trust-anchor.pem
+          if [ ! -s /tmp/trust-anchor.pem ]; then
+            echo "ERROR: RUNNER_UPDATE_PUBKEY is empty in conf/trust.conf" >&2
+            exit 1
+          fi
+          if ! openssl pkey -pubin -in /tmp/trust-anchor.pem -noout; then
+            echo "ERROR: RUNNER_UPDATE_PUBKEY is not a valid PEM public key" >&2
+            exit 1
+          fi
+          echo "update trust anchor present and parses"
+
       - name: Run hermetic tests
         shell: bash
         run: |
@@ -34,3 +59,4 @@ jobs:
           sh tests/run_test.sh
           sh tests/test-inline-stability-sync.sh
           sh tests/test-multiline-rule-policy.sh
+          sh tests/test-update-verify.sh
