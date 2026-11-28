@@ -13,7 +13,7 @@ Release artifacts include SHA256 checksums and SLSA Build L3 provenance generate
 - **Aggressive ET rule pruning**: Optimized for constrained hardware.
 - **Automatic switching**: Seamlessly toggles between `IDS + reactive blocking` and `inline IPS`.
 - **Custom high-performance runtime**: Packaged under `vectorscan-runtime.tar.xz` with:
-  - `Suricata 8.0.6`
+  - `Suricata 8.0.8`
   - `Vectorscan 5.4.14`
   - `nDPI 4.14`
 
