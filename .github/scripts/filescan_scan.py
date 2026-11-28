@@ -15,6 +15,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import time
@@ -42,9 +43,21 @@ VERDICT_SEVERITY = {
     "likely_malicious": 4,
     "malicious": 5,
 }
+HARMFUL_VERDICTS = MALICIOUS_VERDICTS | SUSPICIOUS_VERDICTS
 DEFAULT_POLL_SECONDS = 15
 DEFAULT_MAX_POLLS = 60
 RATE_LIMIT_RETRIES = 3
+
+# Known false positives, keyed by the file name Filescan reports and the YARA
+# rule that matched. The aarch64 Suricata 8.0.8 binary built from OISF tag
+# suricata-8.0.8 contains no SpyEye or banker strings and Filescan's own OSINT
+# group reports NO_THREAT, but "potential_banker" (SpyEye X.Y memory) matches a
+# byte pattern in the 11 MB static binary. Only these exact rules on these exact
+# files are ignored; any other rule or AV label still fails the gate.
+ALLOWED_YARA_RULES = {
+    "suricata": {"potential_banker"},
+}
+YARA_RULE_RE = re.compile(r'Matched YARA rule "([^"]+)"')
 
 ARCHIVE_EXTENSIONS = (
     ".7z",
@@ -348,8 +361,8 @@ def tag_names(report: dict[str, object]) -> list[str]:
     return unique
 
 
-def report_signals(report: dict[str, object]) -> list[str]:
-    signals: list[str] = []
+def report_signals(report: dict[str, object]) -> list[dict[str, object]]:
+    signals: list[dict[str, object]] = []
     for group in report.get("allSignalGroups") or []:
         if not isinstance(group, dict):
             continue
@@ -358,8 +371,43 @@ def report_signals(report: dict[str, object]) -> list[str]:
             continue
         verdict = group.get("verdict")
         label = verdict.get("verdict") if isinstance(verdict, dict) else None
-        signals.append(f"{description} ({label or 'n/a'})")
+        readable = [
+            str(entry["signalReadable"])
+            for entry in group.get("signals") or []
+            if isinstance(entry, dict) and entry.get("signalReadable")
+        ]
+        signals.append(
+            {
+                "group": str(description),
+                "verdict": str(label or "").lower(),
+                "readable": readable,
+            }
+        )
     return signals
+
+
+def allowed_rules(row: dict[str, object]) -> list[str]:
+    """Return the allowlisted YARA rules if they are the only reason for a flag."""
+    file_rules = ALLOWED_YARA_RULES.get(Path(str(row["name"])).name, set())
+    if not file_rules or row["av_labels"]:
+        return []
+    allowed: list[str] = []
+    for signal in row["signals"]:
+        if signal["verdict"] not in HARMFUL_VERDICTS:
+            continue
+        readable = signal["readable"]
+        if not readable:
+            return []
+        for line in readable:
+            match = YARA_RULE_RE.search(line)
+            if not match or match.group(1) not in file_rules:
+                return []
+            allowed.append(match.group(1))
+    return allowed
+
+
+def effective_verdict(row: dict[str, object]) -> str:
+    return "no_threat" if row.get("allowed") else str(row["verdict"])
 
 
 def report_av_labels(report: dict[str, object]) -> list[str]:
@@ -388,19 +436,19 @@ def verdict_rows(payload: dict[str, object]) -> list[dict[str, object]]:
             else ""
         )
         verdict, threat_level, confidence = report_verdict(report)
-        rows.append(
-            {
-                "name": name,
-                "sha256": digest,
-                "verdict": verdict,
-                "threat_level": threat_level,
-                "confidence": confidence,
-                "report_id": report_id,
-                "tags": tag_names(report),
-                "signals": report_signals(report),
-                "av_labels": report_av_labels(report),
-            }
-        )
+        row = {
+            "name": name,
+            "sha256": digest,
+            "verdict": verdict,
+            "threat_level": threat_level,
+            "confidence": confidence,
+            "report_id": report_id,
+            "tags": tag_names(report),
+            "signals": report_signals(report),
+            "av_labels": report_av_labels(report),
+        }
+        row["allowed"] = allowed_rules(row) if verdict in HARMFUL_VERDICTS else []
+        rows.append(row)
 
     archive = payload.get("sourceArchive")
     if isinstance(archive, dict) and archive.get("verdict"):
@@ -415,6 +463,7 @@ def verdict_rows(payload: dict[str, object]) -> list[dict[str, object]]:
                 "tags": tag_names({"allTags": archive.get("tags")}),
                 "signals": [],
                 "av_labels": [],
+                "allowed": [],
             }
         )
     return rows
@@ -423,15 +472,17 @@ def verdict_rows(payload: dict[str, object]) -> list[dict[str, object]]:
 def worst_row(rows: list[dict[str, object]]) -> dict[str, object]:
     return max(
         rows,
-        key=lambda row: VERDICT_SEVERITY.get(str(row["verdict"]), 0),
+        key=lambda row: VERDICT_SEVERITY.get(effective_verdict(row), 0),
     )
 
 
 def markdown_row(row: dict[str, object]) -> str:
     tags = ", ".join(list(row["tags"])[:4]) or "-"
     signals = row["signals"]
-    signal_text = signals[0] if signals else "-"
+    signal_text = signals[0]["group"] if signals else "-"
     verdict = str(row["verdict"]) or "n/a"
+    if row.get("allowed"):
+        verdict += f" (allowlisted: {', '.join(row['allowed'])})"
     return (
         f"| `{row['name']}` | {verdict} | {float(row['threat_level']):.2f} | "
         f"{signal_text} | {tags} |"
@@ -465,7 +516,9 @@ def report_failure(
         f"flow: {flow_id}",
         f"report: {row['report_id'] or 'unknown'}",
     ]
-    details.extend(f"signal: {signal}" for signal in row["signals"])
+    for signal in row["signals"]:
+        details.append(f"signal: {signal['group']} ({signal['verdict'] or 'n/a'})")
+        details.extend(f"  {line}" for line in signal["readable"])
     details.extend(f"av: {label}" for label in row["av_labels"])
     return (
         f"{path}: {reason} ({row['name']}), sha256={sha256}",
@@ -552,14 +605,20 @@ def main() -> int:
                 f"confidence={float(row['confidence']):.2f}, tags={tags}",
                 flush=True,
             )
+            if row.get("allowed"):
+                print(
+                    f"  {row['name']}: ignoring known false-positive YARA rule "
+                    f"{', '.join(row['allowed'])}",
+                    flush=True,
+                )
 
         worst = worst_row(report_rows)
-        verdict = str(worst["verdict"])
+        verdict = effective_verdict(worst)
         if verdict in MALICIOUS_VERDICTS:
             failures.append(report_failure(path, sha256, flow_id, worst, "malicious verdict"))
         elif verdict in SUSPICIOUS_VERDICTS and fail_on_suspicious:
             failures.append(report_failure(path, sha256, flow_id, worst, "suspicious verdict"))
-        elif all(str(row["verdict"]) not in SAFE_VERDICTS | MALICIOUS_VERDICTS | SUSPICIOUS_VERDICTS for row in report_rows):
+        elif all(effective_verdict(row) not in SAFE_VERDICTS | HARMFUL_VERDICTS for row in report_rows):
             failures.append(
                 report_failure(
                     path,
