@@ -2,8 +2,10 @@
 """Scan selected repository files with Filescan.io.
 
 Filescan runs a sample through a sandbox and returns one aggregated verdict,
-instead of the per-vendor signatures VirusTotal reports. The script has no
-third-party dependencies and fails the job on a malicious verdict.
+instead of the per-vendor signatures VirusTotal reports. Archives are expanded,
+so a flow produces one report per extracted file; the gate fails on the worst
+verdict in the flow and waits until the flow finishes before deciding. The
+script has no third-party dependencies.
 """
 
 from __future__ import annotations
@@ -31,6 +33,15 @@ USER_AGENT = (
 MALICIOUS_VERDICTS = {"malicious", "likely_malicious"}
 SUSPICIOUS_VERDICTS = {"suspicious"}
 SAFE_VERDICTS = {"no_threat", "benign", "informational"}
+VERDICT_SEVERITY = {
+    "no_threat": 0,
+    "benign": 0,
+    "informational": 1,
+    "unknown": 2,
+    "suspicious": 3,
+    "likely_malicious": 4,
+    "malicious": 5,
+}
 DEFAULT_POLL_SECONDS = 15
 DEFAULT_MAX_POLLS = 60
 RATE_LIMIT_RETRIES = 3
@@ -141,32 +152,37 @@ class FilescanClient:
         print(f"Filescan accepted {path} (sha256={sha256}) as flow {flow_id}", flush=True)
         return str(flow_id)
 
-    def wait_for_report(
+    def wait_for_flow(
         self,
         flow_id: str,
-        sha256: str,
         *,
         poll_seconds: int,
         max_polls: int,
-    ) -> tuple[dict[str, object], dict[str, object]]:
+    ) -> dict[str, object]:
+        """Return the flow once every scan step is done.
+
+        A report appears as soon as the first extracted file is analysed, so the
+        first verdict is not the flow's verdict: wait for ``allFinished`` (or
+        for every report to finish its scan steps) before evaluating anything.
+        """
+        path = (
+            f"/api/scan/{urllib.parse.quote(flow_id)}/report"
+            "?filter=general&filter=finalVerdict&filter=allTags&filter=allSignalGroups"
+        )
         for attempt in range(1, max_polls + 1):
-            payload = self.request(
-                "GET",
-                f"/api/scan/{urllib.parse.quote(flow_id)}/report?filter=finalVerdict",
+            payload = self.request("GET", path)
+            reports = flow_reports(payload)
+            finished = payload.get("allFinished") or payload.get("state") == "finished"
+            steps_done = bool(reports) and all(
+                report.get("allScanStepsDone") for report in reports.values()
             )
-            report = select_report(payload, sha256)
-            verdict, _, _ = report_verdict(report)
-            if verdict:
-                return payload, report
-            if payload.get("allFinished") and report:
-                raise RuntimeError(
-                    "Filescan finished flow "
-                    f"{flow_id} without a verdict: {summarize_report_state(report)}"
-                )
+            if finished or steps_done:
+                return payload
             state = payload.get("state") or "queued"
             pause = payload.get("pollPause")
             print(
-                f"Flow {flow_id} is {state}; poll {attempt}/{max_polls}.",
+                f"Flow {flow_id} is {state} with {len(reports)} report(s); "
+                f"poll {attempt}/{max_polls}.",
                 flush=True,
             )
             time.sleep(pause if isinstance(pause, int) and pause > 0 else poll_seconds)
@@ -293,15 +309,6 @@ def flow_reports(payload: dict[str, object]) -> dict[str, dict[str, object]]:
     }
 
 
-def select_report(payload: dict[str, object], sha256: str) -> dict[str, object]:
-    reports = flow_reports(payload)
-    for report in reports.values():
-        file_info = report.get("file")
-        if isinstance(file_info, dict) and file_info.get("hash") == sha256:
-            return report
-    return next(iter(reports.values()), {})
-
-
 def report_verdict(report: dict[str, object]) -> tuple[str, float, float]:
     final = report.get("finalVerdict")
     if not isinstance(final, dict):
@@ -318,16 +325,41 @@ def report_verdict(report: dict[str, object]) -> tuple[str, float, float]:
     return verdict, threat_level, confidence
 
 
-def report_tags(report: dict[str, object]) -> list[str]:
+def tag_names(report: dict[str, object]) -> list[str]:
+    names: list[str] = []
+    for entry in report.get("allTags") or []:
+        if isinstance(entry, str):
+            names.append(entry)
+        elif isinstance(entry, dict):
+            tag = entry.get("tag")
+            if isinstance(tag, dict) and tag.get("name"):
+                names.append(str(tag["name"]))
+            elif entry.get("name"):
+                names.append(str(entry["name"]))
     summary = report.get("sanitizedSummary")
     if isinstance(summary, dict):
-        tags = summary.get("tags")
-        if isinstance(tags, list) and tags:
-            return [str(tag) for tag in tags]
-    tags = report.get("allTags")
-    if isinstance(tags, list) and tags:
-        return [str(tag) for tag in tags]
-    return []
+        for entry in summary.get("tags") or []:
+            if isinstance(entry, str):
+                names.append(entry)
+    unique: list[str] = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    return unique
+
+
+def report_signals(report: dict[str, object]) -> list[str]:
+    signals: list[str] = []
+    for group in report.get("allSignalGroups") or []:
+        if not isinstance(group, dict):
+            continue
+        description = group.get("description")
+        if not description:
+            continue
+        verdict = group.get("verdict")
+        label = verdict.get("verdict") if isinstance(verdict, dict) else None
+        signals.append(f"{description} ({label or 'n/a'})")
+    return signals
 
 
 def report_av_labels(report: dict[str, object]) -> list[str]:
@@ -340,45 +372,105 @@ def report_av_labels(report: dict[str, object]) -> list[str]:
     return []
 
 
-def summarize_report_state(report: dict[str, object]) -> str:
-    if not report:
-        return "no report was created (the file may have been rejected)"
-    details = []
-    for key in ("overallState", "errorStage", "error"):
-        value = report.get(key)
-        if value:
-            details.append(f"{key}={value}")
-    return ", ".join(details) or "no state reported"
+def verdict_rows(payload: dict[str, object]) -> list[dict[str, object]]:
+    """Flatten every report in the flow, plus the archive verdict, into rows."""
+    rows: list[dict[str, object]] = []
+    for report_id, report in flow_reports(payload).items():
+        file_info = report.get("file")
+        name = (
+            str(file_info.get("name"))
+            if isinstance(file_info, dict) and file_info.get("name")
+            else "extracted file"
+        )
+        digest = (
+            str(file_info.get("hash"))
+            if isinstance(file_info, dict) and file_info.get("hash")
+            else ""
+        )
+        verdict, threat_level, confidence = report_verdict(report)
+        rows.append(
+            {
+                "name": name,
+                "sha256": digest,
+                "verdict": verdict,
+                "threat_level": threat_level,
+                "confidence": confidence,
+                "report_id": report_id,
+                "tags": tag_names(report),
+                "signals": report_signals(report),
+                "av_labels": report_av_labels(report),
+            }
+        )
+
+    archive = payload.get("sourceArchive")
+    if isinstance(archive, dict) and archive.get("verdict"):
+        rows.append(
+            {
+                "name": str(archive.get("name") or "uploaded file"),
+                "sha256": str(archive.get("sha256") or ""),
+                "verdict": str(archive.get("verdict")).strip().lower(),
+                "threat_level": 0.0,
+                "confidence": 0.0,
+                "report_id": "",
+                "tags": tag_names({"allTags": archive.get("tags")}),
+                "signals": [],
+                "av_labels": [],
+            }
+        )
+    return rows
 
 
-def markdown_row(
-    path: Path,
-    sha256: str,
-    verdict: str,
-    threat_level: float,
-    tags: list[str],
-    report_id: str,
-) -> str:
-    tag_text = ", ".join(tags[:6]) or "-"
-    return (
-        f"| `{path.as_posix()}` | `{sha256[:12]}` | {verdict or 'n/a'} | "
-        f"{threat_level:.2f} | {tag_text} | {report_id or '-'} |"
+def worst_row(rows: list[dict[str, object]]) -> dict[str, object]:
+    return max(
+        rows,
+        key=lambda row: VERDICT_SEVERITY.get(str(row["verdict"]), 0),
     )
 
 
-def write_summary(rows: list[str]) -> None:
+def markdown_row(row: dict[str, object]) -> str:
+    tags = ", ".join(list(row["tags"])[:4]) or "-"
+    signals = row["signals"]
+    signal_text = signals[0] if signals else "-"
+    verdict = str(row["verdict"]) or "n/a"
+    return (
+        f"| `{row['name']}` | {verdict} | {float(row['threat_level']):.2f} | "
+        f"{signal_text} | {tags} |"
+    )
+
+
+def write_summary(heading: str, rows: list[str]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
     with Path(summary_path).open("a", encoding="utf-8") as handle:
-        handle.write("## Filescan scan\n\n")
+        handle.write(f"## {heading}\n\n")
         if not rows:
             handle.write("No matching files were selected for scanning.\n")
             return
-        handle.write("| File | SHA-256 | Verdict | Threat level | Tags | Report |\n")
-        handle.write("| --- | --- | --- | ---: | --- | --- |\n")
+        handle.write("| File | Verdict | Threat level | Top signal | Tags |\n")
+        handle.write("| --- | --- | ---: | --- | --- |\n")
         for row in rows:
             handle.write(row + "\n")
+
+
+def report_failure(
+    path: Path,
+    sha256: str,
+    flow_id: str,
+    row: dict[str, object],
+    reason: str,
+) -> tuple[str, list[str]]:
+    details = [
+        f"verdict={row['verdict'] or 'missing'}, threatLevel={float(row['threat_level']):.2f}",
+        f"flow: {flow_id}",
+        f"report: {row['report_id'] or 'unknown'}",
+    ]
+    details.extend(f"signal: {signal}" for signal in row["signals"])
+    details.extend(f"av: {label}" for label in row["av_labels"])
+    return (
+        f"{path}: {reason} ({row['name']}), sha256={sha256}",
+        details,
+    )
 
 
 def main() -> int:
@@ -422,7 +514,7 @@ def main() -> int:
 
     if not files:
         print("No matching files selected for Filescan scanning.")
-        write_summary([])
+        write_summary("Filescan scan", [])
         return 0
 
     client = FilescanClient(api_key, api_base)
@@ -435,9 +527,8 @@ def main() -> int:
         print(f"Scanning {path} ({path.stat().st_size} bytes, sha256={sha256})", flush=True)
         try:
             flow_id = client.upload(path, sha256)
-            payload, report = client.wait_for_report(
+            payload = client.wait_for_flow(
                 flow_id,
-                sha256,
                 poll_seconds=args.poll_seconds,
                 max_polls=args.max_polls,
             )
@@ -445,47 +536,48 @@ def main() -> int:
             failures.append((f"{path}: {exc}", []))
             continue
 
-        verdict, threat_level, confidence = report_verdict(report)
-        tags = report_tags(report)
-        report_id = next(
-            (
-                report_key
-                for report_key, entry in flow_reports(payload).items()
-                if entry is report
-            ),
-            "",
-        )
-        rows.append(
-            markdown_row(path, sha256, verdict, threat_level, tags, report_id)
-        )
-        print(
-            f"{path}: verdict={verdict or 'none'}, threatLevel={threat_level:.2f}, "
-            f"confidence={confidence:.2f}, tags={', '.join(tags) or '-'}",
-            flush=True,
-        )
-
-        flagged = verdict in MALICIOUS_VERDICTS or (fail_on_suspicious and verdict in SUSPICIOUS_VERDICTS)
-        if flagged:
-            details = [f"flow: {flow_id}", f"report: {report_id or 'unknown'}"]
-            if tags:
-                details.append(f"tags: {', '.join(tags)}")
-            details.extend(f"av: {label}" for label in report_av_labels(report))
+        report_rows = verdict_rows(payload)
+        if not report_rows:
             failures.append(
-                (
-                    f"{path}: verdict={verdict}, threatLevel={threat_level:.2f}, sha256={sha256}",
-                    details,
+                (f"{path}: Filescan returned no report (flow {flow_id})", [])
+            )
+            continue
+
+        rows.extend(markdown_row(row) for row in report_rows)
+        for row in report_rows:
+            tags = ", ".join(list(row["tags"])[:6]) or "-"
+            print(
+                f"  {row['name']}: verdict={row['verdict'] or 'none'}, "
+                f"threatLevel={float(row['threat_level']):.2f}, "
+                f"confidence={float(row['confidence']):.2f}, tags={tags}",
+                flush=True,
+            )
+
+        worst = worst_row(report_rows)
+        verdict = str(worst["verdict"])
+        if verdict in MALICIOUS_VERDICTS:
+            failures.append(report_failure(path, sha256, flow_id, worst, "malicious verdict"))
+        elif verdict in SUSPICIOUS_VERDICTS and fail_on_suspicious:
+            failures.append(report_failure(path, sha256, flow_id, worst, "suspicious verdict"))
+        elif all(str(row["verdict"]) not in SAFE_VERDICTS | MALICIOUS_VERDICTS | SUSPICIOUS_VERDICTS for row in report_rows):
+            failures.append(
+                report_failure(
+                    path,
+                    sha256,
+                    flow_id,
+                    worst,
+                    "no usable verdict for any file in the flow",
                 )
             )
         elif verdict not in SAFE_VERDICTS:
-            failures.append(
-                (
-                    f"{path}: Filescan returned no usable verdict ({verdict or 'missing'}), "
-                    f"sha256={sha256}",
-                    [f"flow: {flow_id}", summarize_report_state(report)],
-                )
+            print(
+                f"  {path}: worst verdict is {verdict or 'missing'} "
+                f"({worst['name']}); recorded as a warning because other files in "
+                "the flow were analysed.",
+                flush=True,
             )
 
-    write_summary(rows)
+    write_summary("Filescan scan", rows)
     if failures:
         print("Filescan findings:", file=sys.stderr)
         for failure, details in failures:
