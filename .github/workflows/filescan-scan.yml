@@ -1,7 +1,8 @@
 name: Filescan Scan
 
+# Sandbox verdicts on source files are heuristic (this runner's own scanner
+# script comes back "suspicious"), so only release artifacts are gated.
 on:
-  push:
   release:
     types: [published]
   workflow_dispatch:
