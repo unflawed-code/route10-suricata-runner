@@ -23,6 +23,11 @@ import uuid
 from pathlib import Path
 
 DEFAULT_API_BASE = "https://www.filescan.io"
+# Cloudflare in front of filescan.io rejects urllib's default user agent.
+USER_AGENT = (
+    "route10-suricata-runner-filescan/1.0 "
+    "(+https://github.com/unflawed-code/route10-suricata-runner)"
+)
 MALICIOUS_VERDICTS = {"malicious", "likely_malicious"}
 SUSPICIOUS_VERDICTS = {"suspicious"}
 SAFE_VERDICTS = {"no_threat", "benign", "informational"}
@@ -90,7 +95,7 @@ class FilescanClient:
         headers: dict[str, str] | None = None,
     ) -> dict[str, object]:
         url = f"{self.base_url}{path}"
-        req_headers = {"Accept": "application/json"}
+        req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         if self.api_key:
             req_headers["X-Api-Key"] = self.api_key
         if headers:
