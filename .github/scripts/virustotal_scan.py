@@ -260,6 +260,31 @@ def summarize_stats(payload: dict[str, object]) -> dict[str, int]:
     return {str(key): int(value) for key, value in stats.items()}
 
 
+def detection_details(payload: dict[str, object]) -> list[str]:
+    """Name the engines that flagged a file, so a single hit can be triaged.
+
+    A file report carries ``last_analysis_results``; an analysis created by an
+    upload carries ``results``. Both are keyed differently, so accept either.
+    """
+    data = payload.get("data", {})
+    attributes = data.get("attributes", {}) if isinstance(data, dict) else {}
+    results = attributes.get("last_analysis_results") or attributes.get("results") or {}
+    if not isinstance(results, dict):
+        return []
+
+    details: list[str] = []
+    for key, entry in sorted(results.items()):
+        if not isinstance(entry, dict):
+            continue
+        category = str(entry.get("category", ""))
+        if category not in ("malicious", "suspicious"):
+            continue
+        engine = str(entry.get("engine_name") or key)
+        verdict = str(entry.get("result") or "unlabelled")
+        details.append(f"{engine}: {category}: {verdict}")
+    return details
+
+
 def poll_analysis(
     client: VirusTotalClient,
     analysis_id: str,
@@ -352,7 +377,7 @@ def main() -> int:
 
     client = VirusTotalClient(api_key, args.rate_delay)
     fail_on_suspicious = os.environ.get("VT_FAIL_ON_SUSPICIOUS", "1") == "1"
-    failures: list[str] = []
+    failures: list[tuple[str, list[str]]] = []
     rows: list[str] = []
 
     print(f"VirusTotal scan mode: {args.mode}")
@@ -383,14 +408,19 @@ def main() -> int:
         suspicious = stats.get("suspicious", 0)
         if malicious > 0 or (fail_on_suspicious and suspicious > 0):
             failures.append(
-                f"{path}: malicious={malicious}, suspicious={suspicious}, sha256={sha256}"
+                (
+                    f"{path}: malicious={malicious}, suspicious={suspicious}, sha256={sha256}",
+                    detection_details(report),
+                )
             )
 
     write_summary(rows)
     if failures:
         print("VirusTotal detections found:", file=sys.stderr)
-        for failure in failures:
+        for failure, engines in failures:
             print(f"- {failure}", file=sys.stderr)
+            for engine in engines:
+                print(f"    {engine}", file=sys.stderr)
         return 1
 
     print("VirusTotal scan completed without malicious or suspicious detections.")
