@@ -90,7 +90,9 @@ class FilescanClient:
         headers: dict[str, str] | None = None,
     ) -> dict[str, object]:
         url = f"{self.base_url}{path}"
-        req_headers = {"X-Api-Key": self.api_key, "Accept": "application/json"}
+        req_headers = {"Accept": "application/json"}
+        if self.api_key:
+            req_headers["X-Api-Key"] = self.api_key
         if headers:
             req_headers.update(headers)
 
@@ -394,10 +396,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("FILESCAN_API_KEY")
+    api_key = (os.environ.get("FILESCAN_API_KEY") or "").strip()
     if not api_key:
-        print("FILESCAN_API_KEY is not set.", file=sys.stderr)
-        return 2
+        print(
+            "FILESCAN_API_KEY is not set; scanning anonymously. "
+            "Anonymous scans produce public reports and get the lowest queue priority.",
+            flush=True,
+        )
 
     api_base = os.environ.get("FILESCAN_API_BASE", DEFAULT_API_BASE)
     fail_on_suspicious = os.environ.get("FILESCAN_FAIL_ON_SUSPICIOUS", "1") == "1"
