@@ -109,7 +109,7 @@ the SLSA provenance (`slsa-verifier`) and the Sigstore bundle (`cosign`, which
 also confirms the Rekor inclusion proof).
 
 ```sh
-./scripts/verify-release.sh v3.5.1
+sh scripts/verify-release.sh v3.5.1
 ```
 
 It needs `gh` (or `curl`), `openssl`, and the `slsa-verifier` and `cosign`
