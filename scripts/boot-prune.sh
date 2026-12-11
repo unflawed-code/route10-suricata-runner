@@ -173,6 +173,7 @@ mkdir -p /var/lib/suricata/cache/sgh
 chown -R suricata:suricata /var/log/suricata /var/run/suricata 2>/dev/null || true
 chown -R suricata:suricata /a/suricata/data/cache /a/suricata/data/cache/sgh 2>/dev/null || true
 disable_file_magic_outputs
+normalize_vendor_logrotate_permissions
 apply_feature_patches "$ENABLE_NDPI" "$ENABLE_WEBSOCKET" "$ENABLE_WEBSOCKET_RULES" "$ENABLE_NDPI_BYPASS" "$ENABLE_NDPI_SECURITY"
 
 detect_lan_ifaces() {

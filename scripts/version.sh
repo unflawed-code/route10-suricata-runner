@@ -2,7 +2,7 @@
 
 # These are the "Code" versions (what is currently in the scripts)
 SURICATA_RUNNER_NAME="Route10 Suricata Runner"
-SURICATA_RUNNER_VERSION="3.5.0"
+SURICATA_RUNNER_VERSION="3.5.1"
 SURICATA_RUNNER_AUTHOR="https://github.com/unflawed-code"
 SURICATA_BUNDLED_VERSION="8.0.8"
 VECTORSCAN_BUNDLED_VERSION="5.4.14"

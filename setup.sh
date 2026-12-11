@@ -177,6 +177,18 @@ ensure_post_cfg_hook() {
     fi
 }
 
+# Older release tarballs shipped neither lib/ nor conf/. Without them the
+# updater cannot verify a release at all, so fail here instead of silently at
+# 04:30 every night.
+missing_verify=0
+for required in lib/update-verify.sh lib/vendor/route10-signature.sh conf/trust.conf; do
+    if [ ! -f "${REMOTE_DIR}/${required}" ]; then
+        log "ERROR: ${REMOTE_DIR}/${required} is missing; this installation is incomplete and cannot verify updates (reinstall from a release tarball)"
+        missing_verify=1
+    fi
+done
+[ "$missing_verify" = "0" ] || exit 1
+
 log "Setting permissions on scripts..."
 ensure_project_script_permissions
 
@@ -308,7 +320,10 @@ sync_managed_rules
 log "Installing firewall hotplug hook..."
 if [ -f "${REMOTE_DIR}/scripts/90-suricata-firewall" ]; then
     mkdir -p /etc/hotplug.d/firewall
-    cp -f "${REMOTE_DIR}/scripts/90-suricata-firewall" /etc/hotplug.d/firewall/90-suricata-firewall
+    # Bake in the real install path: the hook lives outside the project tree and
+    # cannot work it out from its own location.
+    sed "s|@PROJECT_DIR@|${REMOTE_DIR}|g" "${REMOTE_DIR}/scripts/90-suricata-firewall" \
+        > /etc/hotplug.d/firewall/90-suricata-firewall
     chmod 755 /etc/hotplug.d/firewall/90-suricata-firewall
 fi
 

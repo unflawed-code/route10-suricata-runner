@@ -2,7 +2,10 @@
 # Suricata firewall hotplug hook to restore iptables rules on reload
 [ "$ACTION" = "add" ] || exit 0
 
-POLICY_CONF="/cfg/suricata-runner/ips-policy.conf"
+# setup.sh replaces the placeholder token below with the real install path
+# when it copies this hook, so a non-default directory still finds its policy.
+POLICY_CONF="@PROJECT_DIR@/ips-policy.conf"
+[ -f "$POLICY_CONF" ] || POLICY_CONF="/cfg/suricata-runner/ips-policy.conf"
 [ -f "$POLICY_CONF" ] || POLICY_CONF="/etc/suricata/ips-policy.conf"
 [ -f "$POLICY_CONF" ] || exit 0
 

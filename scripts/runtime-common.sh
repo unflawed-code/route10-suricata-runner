@@ -295,6 +295,63 @@ restore_offload_state() {
     rm -f "$OFFLOAD_STATE"
 }
 
+# In inline mode nothing consumes the eve datagram socket, so every event sent
+# there is formatted and then dropped (plus a startup warning). Point the
+# alert-only eve output at a real file instead, and disable the socket copy.
+retarget_alert_output() {
+    local yaml="$1"
+    [ -f "$yaml" ] || return 0
+    grep -q '/var/run/ips\.sock' "$yaml" || return 0
+
+    awk '
+    { line[NR] = $0 }
+    END {
+        n = NR; i = 1
+        while (i <= n) {
+            if (line[i] ~ /^  - eve-log:/) {
+                j = i + 1
+                while (j <= n && line[j] !~ /^  - /) j++
+                is_sock = 0; is_syslog = 0
+                for (k = i; k < j; k++) {
+                    if (line[k] ~ /\/var\/run\/ips\.sock/) is_sock = 1
+                    if (line[k] ~ /^[[:space:]]*filetype:[[:space:]]*syslog[[:space:]]*$/) is_syslog = 1
+                }
+                for (k = i; k < j; k++) {
+                    if (is_sock && line[k] ~ /^[[:space:]]*enabled:[[:space:]]*yes[[:space:]]*$/) {
+                        sub(/enabled:[[:space:]]*yes/, "enabled: no", line[k])
+                    }
+                    if (is_syslog) {
+                        if (line[k] ~ /^[[:space:]]*filetype:[[:space:]]*syslog[[:space:]]*$/) {
+                            sub(/syslog/, "regular", line[k])
+                        } else if (line[k] ~ /^[[:space:]]*identity:/) {
+                            sub(/identity:.*/, "filename: eve.json", line[k])
+                        }
+                    }
+                }
+                i = j
+                continue
+            }
+            i++
+        }
+        for (k = 1; k <= n; k++) print line[k]
+    }' "$yaml" > "${yaml}.tmp" && mv "${yaml}.tmp" "$yaml"
+}
+
+# Some firmware ships /etc/logrotate.d/suricata as 0664. logrotate refuses to
+# read a config that group or others can write, so the vendor's own rotation is
+# silently skipped. / is tmpfs, so this is re-applied on every boot.
+normalize_vendor_logrotate_permissions() {
+    local vendor_policy="/etc/logrotate.d/suricata"
+    local mode
+    [ -f "$vendor_policy" ] || return 0
+    mode=$((0$(stat -c '%a' "$vendor_policy" 2>/dev/null || echo 0)))
+    if [ $((mode & 022)) -ne 0 ]; then
+        if chmod 644 "$vendor_policy" 2>/dev/null; then
+            log "Normalized permissions on $vendor_policy (logrotate ignores group/other-writable configs)"
+        fi
+    fi
+}
+
 disable_file_magic_outputs() {
     rewrite_section_enabled() {
         local yaml="$1"
@@ -333,6 +390,11 @@ disable_file_magic_outputs() {
         rewrite_section_enabled "$yaml" "tcp-data"
         rewrite_section_enabled "$yaml" "http-body-data"
         rewrite_section_enabled "$yaml" "pcap-log"
+
+        # Only the inline config has no reader for the eve datagram socket.
+        if [ "$yaml" = "/usr/share/suricata/suricata-ips-nfq.yaml" ]; then
+            retarget_alert_output "$yaml"
+        fi
     done
 }
 

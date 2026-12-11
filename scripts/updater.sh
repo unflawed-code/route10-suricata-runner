@@ -77,7 +77,7 @@ fi
 
 UPDATE_VERIFY_LIB="${REMOTE_DIR}/lib/update-verify.sh"
 if [ ! -f "$UPDATE_VERIFY_LIB" ]; then
-    log "ERROR: update verification library missing at $UPDATE_VERIFY_LIB"
+    log "ERROR: update verification library missing at $UPDATE_VERIFY_LIB (incomplete install of $REMOTE_DIR; restore lib/ and conf/ from a release tarball)"
     exit 1
 fi
 . "$UPDATE_VERIFY_LIB"
