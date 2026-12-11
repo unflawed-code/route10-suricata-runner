@@ -101,6 +101,27 @@ sh -c ". lib/vendor/route10-signature.sh;
          /path/to/release-pub.pem"
 ```
 
+## Verify a release's provenance
+
+`verify-release.sh` runs every check an auditor would: the checksum, the
+detached signature against the same `conf/trust.conf` anchor the routers use,
+the SLSA provenance (`slsa-verifier`) and the Sigstore bundle (`cosign`, which
+also confirms the Rekor inclusion proof).
+
+```sh
+./scripts/verify-release.sh v3.5.1
+```
+
+It needs `gh` (or `curl`), `openssl`, and the `slsa-verifier` and `cosign`
+binaries on `PATH` (or via `SLSA_VERIFIER` / `COSIGN`). The accepted signing
+identity is read from the generator pin in
+`.github/workflows/release-provenance.yml`; set `SLSA_GENERATOR_VERSION` to
+override it.
+
+Run it once per release, before publishing. The device only checks that the
+provenance names the archive digest and that the signature matches the trust
+anchor; this script is the stronger, out-of-band check.
+
 ## On the device
 
 ```sh
