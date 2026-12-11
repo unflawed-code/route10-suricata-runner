@@ -108,6 +108,10 @@ jobs:
   provenance:
     name: Generate SLSA provenance
     needs: [build]
+    # Only tags need an attestation. The generator posts to Rekor in a single
+    # attempt with no retry, so running it on every push to main turns a Rekor
+    # hiccup into a red build for provenance nobody consumes.
+    if: startsWith(github.ref, 'refs/tags/')
     permissions:
       actions: read
       id-token: write
